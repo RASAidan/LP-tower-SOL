@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>meteora-lp-bot — Stage A</title>
+<style>
+  :root {
+    --bg: #15161a;
+    --panel: #1c1e24;
+    --border: #2a2d35;
+    --text: #d7d9de;
+    --muted: #8a8d96;
+    --accent: #5fb3a3;
+    --bad: #c97a7a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header {
+    padding: 20px 24px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  main { padding: 20px 24px; max-width: 900px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .panel h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 8px; }
+  .dot.ok { background: var(--accent); }
+  .dot.stopped { background: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { font-family: ui-monospace, Consolas, monospace; }
+  button {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 14px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  button:hover { border-color: var(--bad); color: var(--bad); }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>meteora-lp-bot</h1>
+  <div class="sub">Stage A — dry-run only. No swaps. No sends.</div>
+</header>
+<main>
+  <div class="panel row">
+    <div><span id="status-dot" class="dot ok"></span><span id="status-text">running</span></div>
+    <button id="stop-btn">Stop</button>
+  </div>
+  <div class="panel">
+    <h2>Recent actions</h2>
+    <div id="actions"></div>
+  </div>
+</main>
+<script>
+async function refresh() {
+  try {
+    const res = await fetch('/api/status');
+    const data = await res.json();
+    const dot = document.getElementById('status-dot');
+    const text = document.getElementById('status-text');
+    if (data.stopped) {
+      dot.className = 'dot stopped';
+      text.textContent = 'stopped';
+    } else {
+      dot.className = 'dot ok';
+      text.textContent = 'running';
+    }
+    const container = document.getElementById('actions');
+    if (!data.recent_actions || data.recent_actions.length === 0) {
+      container.innerHTML = '<div class="empty">No actions logged yet.</div>';
+      return;
+    }
+    let rows = data.recent_actions.map(a => `
+      <tr>
+        <td>${a.timestamp ?? ''}</td>
+        <td>${a.pool ?? ''}</td>
+        <td>${a.action_kind ?? ''}</td>
+        <td class="num">${a.fees_claimed_x ?? ''}</td>
+        <td class="num">${a.fees_claimed_y ?? ''}</td>
+        <td>${a.simulated ? 'ok' : (a.simulation_error ?? 'failed')}</td>
+      </tr>`).join('');
+    container.innerHTML = `
+      <table>
+        <thead><tr><th>Time</th><th>Pool</th><th>Action</th><th>Fee X</th><th>Fee Y</th><th>Simulation</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  } catch (e) {
+    // Dashboard polling failure is not fatal to the bot; just show it.
+    document.getElementById('status-text').textContent = 'dashboard unreachable';
+  }
+}
+
+document.getElementById('stop-btn').addEventListener('click', async () => {
+  if (!confirm('Write the STOP file? The bot halts before its next action.')) return;
+  await fetch('/api/stop', { method: 'POST' });
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
