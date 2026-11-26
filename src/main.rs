@@ -13,7 +13,6 @@ mod spl_mint;
 mod state_files;
 
 use calibration_log::CalibrationLogger;
-use config::Config;
 use pipeline::{run_cycle, PolicyParams};
 use policy::CooldownTracker;
 use price::{BinanceVenue, KrakenVenue, PriceVenue, PythVenue};
@@ -21,7 +20,7 @@ use solana_client::RpcFetcher;
 use state_files::{stop_requested, Lock};
 
 fn main() {
-    let cfg = Config::parse_args();
+    let cfg = config::load();
 
     let _lock = match Lock::acquire(&cfg.state_dir) {
         Ok(lock) => lock,
@@ -54,17 +53,22 @@ fn main() {
     let kraken = KrakenVenue::default();
     let binance = BinanceVenue::default();
     let pyth = PythVenue::default();
-    let price_venues: Vec<(&dyn PriceVenue, String)> =
-        match (&cfg.kraken_pair, &cfg.binance_symbol, &cfg.pyth_price_id) {
-            (Some(kraken_pair), Some(binance_symbol), Some(pyth_id)) => vec![
-                (&kraken as &dyn PriceVenue, kraken_pair.clone()),
-                (&binance as &dyn PriceVenue, binance_symbol.clone()),
-                (&pyth as &dyn PriceVenue, pyth_id.clone()),
-            ],
-            _ => vec![],
-        };
+    let price_venues: Vec<(&dyn PriceVenue, String)> = match &cfg.price_feed {
+        Some(feed) => vec![
+            (&kraken as &dyn PriceVenue, feed.kraken_pair.clone()),
+            (&binance as &dyn PriceVenue, feed.binance_symbol.clone()),
+            (&pyth as &dyn PriceVenue, feed.pyth_price_id.clone()),
+        ],
+        None => vec![],
+    };
     if price_venues.is_empty() {
         println!("no price feed configured — guard runs authority checks only, peg-deviation check skipped");
+    }
+
+    for pool in &cfg.pools {
+        if pool.token_value.is_none() {
+            println!("{}: no token_x_price_usd/sol_price_usd set — compounding skipped for this pool until filled in", pool.address);
+        }
     }
 
     if cfg.dashboard_port != 0 {
@@ -81,13 +85,17 @@ fn main() {
             break;
         }
 
-        for &pool in &cfg.pools {
+        for pool in &cfg.pools {
             // A single pool's error (bad RPC response, decode failure,
             // transient network issue) never takes the whole loop down —
             // it's logged and the loop moves on to the next pool/cycle.
-            match run_cycle(&fetcher, &[], &cfg.state_dir, pool, cfg.wallet, &logger, &mut cooldowns, &params) {
-                Ok(outcome) => println!("{pool}: {outcome:?}"),
-                Err(err) => eprintln!("{pool}: cycle error (continuing): {err:#}"),
+            let outcome = run_cycle(
+                &fetcher, &price_venues, &cfg.state_dir, pool.address, cfg.wallet,
+                &logger, &mut cooldowns, &params, pool.token_value,
+            );
+            match outcome {
+                Ok(outcome) => println!("{}: {outcome:?}", pool.address),
+                Err(err) => eprintln!("{}: cycle error (continuing): {err:#}", pool.address),
             }
         }
 

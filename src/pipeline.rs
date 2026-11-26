@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::allowlist::check_instruction;
 use crate::calibration_log::{ActionRecord, CalibrationLogger};
+use crate::config::TokenValueInputs;
 use crate::dlmm::instructions::{build_claim_fee2, ClaimFee2Accounts};
 use crate::discovery::discover_pool;
 use crate::guard::{evaluate_guard, load_or_capture_baseline, AuthoritySnapshot, GuardAction};
@@ -30,8 +31,28 @@ pub enum CycleOutcome {
     NoFairPrice { reason: String },
     GuardHalted(GuardAction),
     UnrecognizedMintExtension,
+    /// Pool has positions with pending fees, but no token_x_price_usd /
+    /// sol_price_usd is configured for it, so the compound decision can't
+    /// be made safely — this is reported, not guessed at.
+    PriceNotConfiguredForCompound,
     WouldCompound { position: Pubkey, pending_x: u128, pending_y: u128 },
     NoActionNeeded,
+}
+
+/// Converts a pending-fee amount (in token X's base units) into lamports,
+/// via two USD prices, so the compound threshold — which is denominated
+/// in SOL/lamports — compares like with like regardless of what token X
+/// actually is for a given pool. Fixes a real bug: Stage A originally
+/// assumed token X was always SOL and compared raw base units directly.
+fn fee_value_in_lamports(pending_x_base_units: u128, token_x_decimals: u8, value: TokenValueInputs) -> u64 {
+    let human_amount = pending_x_base_units as f64 / 10f64.powi(token_x_decimals as i32);
+    let value_usd = human_amount * value.token_x_price_usd;
+    let lamports = (value_usd / value.sol_price_usd) * 1_000_000_000.0;
+    if lamports.is_finite() && lamports >= 0.0 {
+        lamports.min(u64::MAX as f64) as u64
+    } else {
+        0
+    }
 }
 
 fn program_upgrade_authority(fetcher: &dyn AccountFetcher, program_id: &Pubkey) -> Result<Option<Pubkey>> {
@@ -60,6 +81,7 @@ pub fn run_cycle(
     logger: &CalibrationLogger,
     cooldowns: &mut CooldownTracker,
     params: &PolicyParams,
+    token_value: Option<TokenValueInputs>,
 ) -> Result<CycleOutcome> {
     let snapshot = discover_pool(fetcher, pool, wallet)?;
 
@@ -111,14 +133,19 @@ pub fn run_cycle(
 
     let threshold = compound_threshold_lamports(params.tx_cost_lamports, params.daily_yield_bps, params.horizon_days);
 
+    let has_any_pending_fees = snapshot.positions.iter().any(|(_, p)| p.total_pending_fees() != (0, 0));
+    if has_any_pending_fees && token_value.is_none() {
+        return Ok(CycleOutcome::PriceNotConfiguredForCompound);
+    }
+
     for (position_pubkey, position) in &snapshot.positions {
         let (pending_x, pending_y) = position.total_pending_fees();
-        // Known Stage A simplification: compares pending_x directly against
-        // a lamports threshold without converting token Y or conversion
-        // through the fair-price oracle. Correct when token X is SOL
-        // (true for both pool 1 and pool 2 as currently planned); needs a
-        // real unit conversion before relying on this with a different X.
-        let pending_value_lamports = pending_x.min(u64::MAX as u128) as u64;
+        if pending_x == 0 && pending_y == 0 {
+            continue;
+        }
+        // token_value is Some here: the has_any_pending_fees check above
+        // already returned early when it's None and any position has fees.
+        let pending_value_lamports = fee_value_in_lamports(pending_x, snapshot.token_x.decimals, token_value.unwrap());
         if !should_compound(pending_value_lamports, threshold) {
             continue;
         }
@@ -219,6 +246,13 @@ mod tests {
         PolicyParams { tx_cost_lamports: 1_000, daily_yield_bps: 50, horizon_days: 5.0, cooldown_hours: 24 }
     }
 
+    // 1:1 token-X-to-SOL price so human_amount (base units / 1e6, since
+    // test mints use 6 decimals) converts straight to an equal lamport
+    // value, keeping the threshold math in these tests easy to check by hand.
+    fn equal_price() -> Option<TokenValueInputs> {
+        Some(TokenValueInputs { token_x_price_usd: 180.0, sol_price_usd: 180.0 })
+    }
+
     fn setup(pending_x: u64) -> (FakeFetcher, Pubkey, Pubkey) {
         let pool = Pubkey::new_unique();
         let wallet = Pubkey::new_unique();
@@ -246,7 +280,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
         let mut cooldowns = CooldownTracker::default();
-        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), None).unwrap();
         assert!(matches!(outcome, CycleOutcome::NoPositions));
     }
 
@@ -257,7 +291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
         let mut cooldowns = CooldownTracker::default();
-        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), equal_price()).unwrap();
         assert!(matches!(outcome, CycleOutcome::WouldCompound { .. }));
         let lines = std::fs::read_to_string(dir.path().join("log.jsonl")).unwrap();
         assert_eq!(lines.lines().count(), 1);
@@ -269,9 +303,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
         let mut cooldowns = CooldownTracker::default();
-        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), equal_price()).unwrap();
         assert!(matches!(outcome, CycleOutcome::NoActionNeeded));
         assert!(!dir.path().join("log.jsonl").exists());
+    }
+
+    #[test]
+    fn full_cycle_reports_price_not_configured_instead_of_guessing() {
+        let (fetcher, pool, wallet) = setup(100_000);
+        let dir = tempfile::tempdir().unwrap();
+        let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
+        let mut cooldowns = CooldownTracker::default();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), None).unwrap();
+        assert!(matches!(outcome, CycleOutcome::PriceNotConfiguredForCompound));
+        assert!(!dir.path().join("log.jsonl").exists());
+    }
+
+    #[test]
+    fn fee_value_in_lamports_matches_hand_computed_example() {
+        // 0.1 wXMR (base units at 12 decimals) at $180, SOL at $180:
+        // 0.1 * 180 = $18 of fees, / $180 per SOL * 1e9 = 1e8 lamports.
+        let pending = 100_000_000_000u128; // 0.1 * 1e12
+        let value = TokenValueInputs { token_x_price_usd: 180.0, sol_price_usd: 180.0 };
+        assert_eq!(fee_value_in_lamports(pending, 12, value), 100_000_000);
     }
 
     #[test]
@@ -291,7 +345,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
         let mut cooldowns = CooldownTracker::default();
-        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), equal_price()).unwrap();
         assert!(matches!(outcome, CycleOutcome::UnrecognizedMintExtension));
         assert!(!dir.path().join("log.jsonl").exists());
     }
@@ -303,7 +357,7 @@ mod tests {
         let logger = CalibrationLogger::new(dir.path().join("log.jsonl"));
         let mut cooldowns = CooldownTracker::default();
         // First cycle captures the baseline (mint authority = None currently).
-        run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), equal_price()).unwrap();
 
         // Now change the X mint's authority and re-fetch: guard must halt
         // before any instruction is built, so the log gets no new line.
@@ -313,7 +367,7 @@ mod tests {
         changed.data[4..36].copy_from_slice(Pubkey::new_unique().as_ref());
         fetcher.accounts.insert(token_x_mint, changed);
 
-        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params()).unwrap();
+        let outcome = run_cycle(&fetcher, &[], dir.path(), pool, wallet, &logger, &mut cooldowns, &base_params(), equal_price()).unwrap();
         assert!(matches!(outcome, CycleOutcome::GuardHalted(GuardAction::FullPullAndHalt)));
         let lines = std::fs::read_to_string(dir.path().join("log.jsonl")).unwrap();
         assert_eq!(lines.lines().count(), 1); // only the first cycle's action, not a second

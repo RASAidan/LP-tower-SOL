@@ -2,3 +2,4 @@
 /state
 *.log
 .env
+/config.toml

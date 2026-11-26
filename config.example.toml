@@ -1,0 +1,35 @@
+# meteora-lp-bot config — Stage A, dry-run only.
+# Fill in `wallet` below (your public address, never a private key), then run:
+#   ./target/release/meteora-lp-bot.exe --config config.toml
+
+rpc_url = "https://api.mainnet-beta.solana.com"
+
+# Your wallet's PUBLIC address only. This bot only ever reads your
+# wallet and simulates — it never asks for or touches a private key.
+wallet = "FILL_IN_YOUR_WALLET_PUBLIC_ADDRESS"
+
+state_dir = "./state"
+poll_interval_secs = 30
+dashboard_port = 4747
+
+# Optional peg-deviation guard feed. Kraken + Binance pair codes filled in;
+# left pyth_price_id blank since all three are required together and I
+# didn't want to guess a Pyth feed id wrong — fill it in from
+# https://hermes.pyth.network/v2/price_feeds?query=xmr&asset_type=crypto
+# to turn this check on. Until then it's simply off (guard still runs
+# the authority-change check regardless).
+kraken_pair = "XXMRZUSD"
+binance_symbol = "XMRUSDT"
+pyth_price_id = ""
+
+# Pool 1 from the original research: a real wXMR/USDC pool, confirmed live
+# on 2026-11-27. Prices below are a same-day snapshot (XMR $446.77, SOL
+# $70.93 via Kraken) — update them before trusting the compound decision,
+# they will drift.
+[[pools]]
+address = "GgoFghiA6Ca7YNmG6dRxwKQWkZhRK8ND47EREz46arot"
+token_x_price_usd = 446.77
+sol_price_usd = 70.93
+
+# Pool 2 (XMR/HYPE) doesn't exist yet — add a second [[pools]] block here
+# once you create it.
