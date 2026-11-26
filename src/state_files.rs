@@ -24,6 +24,15 @@ impl Lock {
             .with_context(|| format!("another instance already holds {}", path.display()))?;
         Ok(Self { path, _file: file })
     }
+
+    /// For registering a Ctrl-C handler: Windows does not reliably run
+    /// `Drop` on a Ctrl-C console event, so relying on `Drop` alone would
+    /// leave a stale lock file after an interrupted run, blocking the next
+    /// clean start. The caller removes this path from a signal handler
+    /// instead of trusting `Drop` to fire.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Drop for Lock {

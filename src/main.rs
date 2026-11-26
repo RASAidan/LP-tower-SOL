@@ -22,13 +22,25 @@ use state_files::{stop_requested, Lock};
 fn main() {
     let cfg = config::load();
 
-    let _lock = match Lock::acquire(&cfg.state_dir) {
+    let lock = match Lock::acquire(&cfg.state_dir) {
         Ok(lock) => lock,
         Err(err) => {
             eprintln!("could not acquire lock on {}: {err:#}", cfg.state_dir.display());
             std::process::exit(1);
         }
     };
+
+    // Ctrl-C (and SIGTERM on Unix) don't reliably run Lock's Drop impl —
+    // Windows in particular skips destructors on a console control event —
+    // so without this, an interrupted run leaves a stale .lock file that
+    // blocks the next clean start. Remove it explicitly, then exit.
+    let lock_path = lock.path().to_path_buf();
+    if let Err(err) = ctrlc::set_handler(move || {
+        let _ = std::fs::remove_file(&lock_path);
+        std::process::exit(0);
+    }) {
+        eprintln!("warning: could not install Ctrl-C handler ({err}); a forced stop may leave a stale lock file");
+    }
 
     let fetcher = RpcFetcher::new(&cfg.rpc_url);
     let logger = CalibrationLogger::new(cfg.state_dir.join("calibration.jsonl"));
